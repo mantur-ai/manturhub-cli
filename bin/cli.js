@@ -1,19 +1,26 @@
 #!/usr/bin/env node
 import { getBaseUrl, saveConfig, loadConfig } from "../lib/config.js";
-import { apiFetch, pollJob } from "../lib/api.js";
+import { apiFetch, classifyJobResponse, isFailedJobStatus, pollJob } from "../lib/api.js";
 import { runInit } from "../lib/setup.js";
-import { skillLs, skillAdd } from "../lib/skill-install.js";
+import { skillLs, skillAdd, skillOutdated, skillUpdate } from "../lib/skill-install.js";
 import { suiteLs, suiteInstall } from "../lib/suite-install.js";
 import { loginViaBrowser } from "../lib/login-link.js";
 import { maybeNotifyUpdate } from "../lib/update-check.js";
+import { maybeNotifySkillUpdates } from "../lib/skill-update-check.js";
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, basename, extname } from "node:path";
 import { parseDynamicParams, validateParams } from "../lib/params.js";
 import { confirmCharge, formatMantou, printBillingResult } from "../lib/billing-confirm.js";
 
-// 本地文件 → MIME(presign 只接受 image/audio/video)
+// 本地文件 → MIME（最终可用类型仍由上传服务端白名单决定）
 const MIME_BY_EXT = {
+  ".md": "text/markdown", ".markdown": "text/markdown", ".txt": "text/plain",
+  ".json": "application/json", ".csv": "text/csv",
+  ".pdf": "application/pdf",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xls": "application/vnd.ms-excel",
   ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
   ".gif": "image/gif", ".bmp": "image/bmp",
   ".mp3": "audio/mpeg", ".wav": "audio/wav", ".m4a": "audio/mp4", ".aac": "audio/aac",
@@ -99,14 +106,16 @@ function catLabel(cat) {
 // Human commands accept either the stable operator ID or its Chinese display name.
 // Machine-facing --json responses keep IDs unchanged for automation compatibility.
 async function resolveOperator(ref) {
-  const direct = await apiFetch(`/api/v1/operators/${encodeURIComponent(ref)}`, { auth: "optional" });
-  if (direct.ok) return direct.json.operator || direct.json;
-  if (direct.status !== 404) throw new Error(`算子信息获取失败（HTTP ${direct.status}）`);
+  if (String(ref).startsWith("op.")) {
+    const direct = await apiFetch(`/api/v1/operators/${encodeURIComponent(ref)}`, { auth: "optional" });
+    if (direct.ok) return direct.json.operator || direct.json;
+    if (direct.status !== 404) throw new Error(`算子信息获取失败（HTTP ${direct.status}）`);
+  }
 
   const listed = await apiFetch("/api/v1/operators?status=online", { auth: "optional" });
   if (!listed.ok) throw new Error(`算子列表获取失败（HTTP ${listed.status}）`);
   const operators = listed.json.operators || listed.json || [];
-  const matches = operators.filter((item) => item?.name === ref);
+  const matches = operators.filter((item) => item?.name === ref || item?.id === ref);
   if (matches.length === 0) throw new Error(`未找到算子“${ref}”`);
   if (matches.length > 1) throw new Error(`算子名称“${ref}”不唯一，请联系平台处理`);
 
@@ -126,13 +135,18 @@ const HELP = `manturhub — ManturHub 算子广场 CLI  v${VERSION}
   manturhub quote <中文算子名>            查询实时计费公式（不要使用 Skill 内的历史价格）
   manturhub run <中文算子名> --json '{}'  试算并确认费用后调用（异步算子自动轮询到出结果）
   manturhub run <中文算子名> --json-file x.json  从文件读参数（prompt 来自配方/用户时更安全）
-  manturhub upload <本地文件>         上传图片/音频/视频 → 公网 URL（喂算子前先转换本地文件）
+  manturhub run <中文算子名> ... --confirm <quote_id>  使用非交互试算返回的报价确认 ID 调用
+  manturhub run <中文算子名> ... --no-wait  提交异步任务后立即返回 poll_url，不自动轮询
+  manturhub upload <本地文件>         上传文档/图片/音频/视频 → 公网 URL（喂算子前先转换本地文件）
   manturhub status <poll_url>         查异步任务状态（配合 run --no-wait）
   manturhub balance                   查询馒头余额
-  manturhub init                      装「ManturHub 使用 skill」+ 写 agent 引导（推荐：让 agent 会用算子）
+  manturhub init [--force]            从线上安装核心 Skill + 写 Agent 引导
   manturhub skill ls                  列出平台 Skill（业务成品流程，如爆款复刻）
   manturhub skill add <slug> [--client claude-code|codex|all]
-                                      自动识别 Agent 并安装 Skill（可显式指定）
+                                      从线上安装 Skill（可显式指定 Agent）
+  manturhub skill outdated            比较本地安装与当前站点的线上版本
+  manturhub skill update <slug> [--client ...] [--force]
+                                      从线上更新；本地改过时默认拒绝覆盖
   manturhub suite ls                  列出 Agent 套件（多角色团队工作区，给 Agent 配一整个团队）
   manturhub suite install <slug>      安装套件为工作目录 ./<slug>/（不复制 API Key）
   manturhub recipe [关键词] [--cat x] 搜配方（已验证创作的效果+可复现参数；分类 video/image/script）
@@ -151,6 +165,7 @@ const HELP = `manturhub — ManturHub 算子广场 CLI  v${VERSION}
 
 async function main() {
   maybeNotifyUpdate(VERSION);
+  maybeNotifySkillUpdates();
   if (cmd && !["help", "--help", "-h"].includes(cmd) && args.slice(1).some((arg) => arg === "--help" || arg === "-h")) {
     console.log(HELP);
     return;
@@ -207,7 +222,13 @@ async function main() {
     }
 
     case "init": {
-      runInit();
+      try {
+        assertFlags(args.slice(1), { boolean: ["force"] });
+      } catch (error) {
+        console.error(error.message);
+        process.exit(1);
+      }
+      await runInit({ force: hasFlag("force") });
       break;
     }
 
@@ -435,16 +456,31 @@ async function main() {
         process.stderr.write(
           `⏳ 异步任务 ${r.json.job_id || ""} 已提交，轮询结果中（预计 ${r.json.estimated_seconds || "?"}s；加 --no-wait 可只拿 job_id）…\n`
         );
-        const final = await pollJob(pollUrl, {
-          onTick: (j) =>
-            process.stderr.write(
-              `   ${j.status || "?"}${j.elapsed_ms ? " " + Math.round(j.elapsed_ms / 1000) + "s" : ""}\n`
-            ),
-        });
+        let final;
+        try {
+          final = await pollJob(pollUrl, {
+            initialBilling: r.json._billing,
+            onTick: (j) =>
+              process.stderr.write(
+                `   ${j.status}${j.elapsed_ms ? " " + Math.round(j.elapsed_ms / 1000) + "s" : ""}\n`
+              ),
+          });
+        } catch (error) {
+          console.error(
+            `异步任务 ${r.json.job_id || ""} 已提交，但状态查询失败：${error.message}`
+          );
+          if (error.billing) {
+            printBillingResult({ _billing: error.billing }, process.stderr, operator.name);
+          }
+          console.error("请勿重新调用算子，以免重复生成和重复扣费。");
+          if (r.json.job_id) console.error(`任务 ID：${r.json.job_id}`);
+          console.error(`轮询地址：${pollUrl}`);
+          console.error("请稍后使用 `manturhub status <poll_url>` 继续查询。");
+          process.exit(1);
+        }
         console.log(JSON.stringify(final, null, 2));
         printBillingResult(final, process.stderr, operator.name);
-        const st = final && final.status;
-        if (st === "failed" || st === "error" || (final && final._timeout)) process.exit(1);
+        if (isFailedJobStatus(final.status) || final._timeout) process.exit(1);
       } else {
         console.log(JSON.stringify(r.json, null, 2));
         printBillingResult(r.json, process.stderr, operator.name);
@@ -456,7 +492,7 @@ async function main() {
     case "upload": {
       const file = args[1];
       if (!file || file.startsWith("--")) {
-        console.error("用法: manturhub upload <本地文件>   (图片/音频/视频 → 公网 URL)");
+        console.error("用法: manturhub upload <本地文件>   (文档/图片/音频/视频 → 公网 URL)");
         process.exit(1);
       }
       try {
@@ -468,7 +504,7 @@ async function main() {
       const mime = mimeFromFile(file);
       if (!mime) {
         console.error(
-          `不支持的文件类型: ${file}\n仅支持图片/音频/视频（png/jpg/webp/gif/mp3/wav/m4a/mp4/mov/webm…）`
+          `不支持的文件类型: ${file}\n支持文档/图片/音频/视频（md/txt/json/csv/pdf/docx/xls/xlsx/png/jpg/mp3/mp4…）`
         );
         process.exit(1);
       }
@@ -516,8 +552,20 @@ async function main() {
         process.exit(1);
       }
       const r = await apiFetch(pu);
+      if (!r.ok) {
+        console.error(`查询失败（HTTP ${r.status}）`);
+        process.exit(1);
+      }
+      let state;
+      try {
+        state = classifyJobResponse(r.json);
+      } catch (error) {
+        console.error(`任务状态响应无效：${error.message}`);
+        process.exit(1);
+      }
       console.log(JSON.stringify(r.json, null, 2));
-      if (!r.ok) process.exit(1);
+      printBillingResult(r.json);
+      if (state.failed) process.exit(1);
       break;
     }
 
@@ -553,15 +601,34 @@ async function main() {
         await skillLs({ json: hasFlag("json") });
       } else if (sub === "add" || sub === "install") {
         try {
-          assertFlags(args.slice(3), { value: ["client"] });
+          assertFlags(args.slice(3), { value: ["client"], boolean: ["force"] });
         } catch (error) {
           console.error(error.message);
           process.exit(1);
         }
-        await skillAdd(args[2], getFlag("client"));
+        await skillAdd(args[2], getFlag("client"), { force: hasFlag("force") });
+      } else if (sub === "outdated") {
+        try {
+          assertFlags(args.slice(2), { boolean: ["json"] });
+        } catch (error) {
+          console.error(error.message);
+          process.exit(1);
+        }
+        await skillOutdated({ json: hasFlag("json") });
+      } else if (sub === "update") {
+        try {
+          assertFlags(args.slice(3), { value: ["client"], boolean: ["force"] });
+        } catch (error) {
+          console.error(error.message);
+          process.exit(1);
+        }
+        await skillUpdate(args[2], getFlag("client"), { force: hasFlag("force") });
       }
       else {
-        console.error("用法: manturhub skill ls   |   manturhub skill add <slug> [--client claude-code|codex|all]");
+        console.error(
+          "用法: manturhub skill ls | outdated | add <slug> | update <slug>"
+          + " [--client claude-code|codex|all] [--force]"
+        );
         process.exit(1);
       }
       break;

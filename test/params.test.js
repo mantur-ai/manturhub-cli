@@ -10,6 +10,8 @@ const schema = {
     { name: "tags", type: "array", required: false },
     { name: "platforms", type: "string[] | string", required: false },
     { name: "mode", type: "string", enum: ["fast", "quality"], required: false },
+    { name: "preview_text", type: "string", minLength: 15, maxLength: 20, required: false },
+    { name: "duration", type: "integer", minimum: 5, maximum: 15, required: false },
   ],
 };
 
@@ -52,6 +54,36 @@ test("schema validation accepts explicitly declared union types", () => {
   assert.throws(
     () => validateParams({ prompt: "hello", platforms: 1 }, schema),
     /需要 array 或 string/
+  );
+});
+
+test("schema validation enforces string length by Unicode characters", () => {
+  assert.deepEqual(
+    validateParams({ prompt: "hello", preview_text: "这是一段用于测试音色效果的完整中文文本" }, schema),
+    { prompt: "hello", preview_text: "这是一段用于测试音色效果的完整中文文本" }
+  );
+  assert.throws(
+    () => validateParams({ prompt: "hello", preview_text: "这段文字太短了" }, schema),
+    /preview_text 长度不能少于 15 个字符/
+  );
+  assert.throws(
+    () => validateParams({ prompt: "hello", preview_text: "这是一段明显超过二十个字符限制的中文试听文本内容" }, schema),
+    /preview_text 长度不能超过 20 个字符/
+  );
+});
+
+test("schema validation enforces numeric minimum and maximum", () => {
+  assert.deepEqual(
+    validateParams({ prompt: "hello", duration: 5 }, schema),
+    { prompt: "hello", duration: 5 }
+  );
+  assert.throws(
+    () => validateParams({ prompt: "hello", duration: 3 }, schema),
+    /duration 不能小于 5/
+  );
+  assert.throws(
+    () => validateParams({ prompt: "hello", duration: 16 }, schema),
+    /duration 不能大于 15/
   );
 });
 

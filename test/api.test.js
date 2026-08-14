@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import test from "node:test";
-import { apiFetch } from "../lib/api.js";
+import { apiFetch, classifyJobResponse } from "../lib/api.js";
 import { getBaseUrl } from "../lib/config.js";
 
 async function withServer(handler, run) {
@@ -105,6 +105,21 @@ test("remote API base requires HTTPS while loopback HTTP remains available for d
     if (previous === undefined) delete process.env.MANTURHUB_BASE;
     else process.env.MANTURHUB_BASE = previous;
   }
+});
+
+test("job responses accept only explicit active and terminal statuses", () => {
+  for (const status of ["created", "queued", "running", "pending", "processing", "in_progress"]) {
+    assert.deepEqual(classifyJobResponse({ status }), { status, terminal: false, failed: false });
+  }
+  for (const status of ["succeeded", "success", "completed", "done"]) {
+    assert.deepEqual(classifyJobResponse({ status }), { status, terminal: true, failed: false });
+  }
+  for (const status of ["failed", "error", "cancelled", "canceled"]) {
+    assert.deepEqual(classifyJobResponse({ status }), { status, terminal: true, failed: true });
+  }
+  assert.throws(() => classifyJobResponse("<html>not found</html>"), /JSON object/);
+  assert.throws(() => classifyJobResponse({ message: "temporary failure" }), /缺少合法的 status/);
+  assert.throws(() => classifyJobResponse({ status: "mystery" }), /未知状态/);
 });
 
 function jsonResponse(res, status, body) {
