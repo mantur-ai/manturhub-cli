@@ -7,6 +7,11 @@ import { suiteLs, suiteInstall } from "../lib/suite-install.js";
 import { loginViaBrowser } from "../lib/login-link.js";
 import { maybeNotifyUpdate } from "../lib/update-check.js";
 import { maybeNotifySkillUpdates } from "../lib/skill-update-check.js";
+import {
+  executeSkillAction,
+  parseSkillExecutionArgs,
+  resolveInstalledSkillRuntime,
+} from "../lib/skill-runtime.js";
 import { createReadStream, readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, basename, extname } from "node:path";
@@ -147,6 +152,12 @@ const HELP = `manturhub — ManturHub 算子广场 CLI  v${VERSION}
   manturhub skill outdated            比较本地安装与当前站点的线上版本
   manturhub skill update <slug> [--client ...] [--force]
                                       从线上更新；本地改过时默认拒绝覆盖
+  manturhub skill doctor <slug> [--client ...] [-- <参数>]
+                                      验证安装完整性并运行 Skill 声明的预检
+  manturhub skill run <slug> --project <目录> [--client ...] [-- <参数>]
+                                      从项目目录启动或恢复 Skill 工作流
+  manturhub skill exec <slug> <action> [--client ...] [--project <目录>] [-- <参数>]
+                                      运行 Skill 白名单内的机器动作
   manturhub suite ls                  列出 Agent 套件（多角色团队工作区，给 Agent 配一整个团队）
   manturhub suite install <slug>      安装套件为工作目录 ./<slug>/（不复制 API Key）
   manturhub recipe [关键词] [--cat x] 搜配方（已验证创作的效果+可复现参数；分类 video/image/script）
@@ -623,11 +634,49 @@ async function main() {
           process.exit(1);
         }
         await skillUpdate(args[2], getFlag("client"), { force: hasFlag("force") });
+      } else if (sub === "doctor" || sub === "run" || sub === "exec") {
+        const slug = args[2];
+        if (!slug || slug.startsWith("--")) {
+          console.error(`用法: manturhub skill ${sub} <slug>${sub === "exec" ? " <action>" : ""}`);
+          process.exit(1);
+        }
+        let action;
+        let remaining;
+        if (sub === "exec") {
+          action = args[3];
+          if (!action || action.startsWith("--")) {
+            console.error("用法: manturhub skill exec <slug> <action> [--client ...] [--project <目录>] [-- <参数>]");
+            process.exit(1);
+          }
+          remaining = args.slice(4);
+        } else {
+          remaining = args.slice(3);
+        }
+        let options;
+        try {
+          options = parseSkillExecutionArgs(remaining, { requireProject: sub === "run" });
+          if (!action) {
+            const runtime = resolveInstalledSkillRuntime(slug, {
+              client: options.client,
+              cliVersion: VERSION,
+            });
+            action = sub === "doctor" ? runtime.manifest.doctor_action : runtime.manifest.run_action;
+            if (!action) throw new Error(`Skill「${slug}」没有声明 ${sub}_action`);
+          }
+          const exitCode = await executeSkillAction(slug, action, options.actionArgs, {
+            client: options.client,
+            project: options.project,
+            cliVersion: VERSION,
+          });
+          if (exitCode !== 0) process.exit(exitCode);
+        } catch (error) {
+          console.error(error.message);
+          process.exit(1);
+        }
       }
       else {
         console.error(
-          "用法: manturhub skill ls | outdated | add <slug> | update <slug>"
-          + " [--client claude-code|codex|all] [--force]"
+          "用法: manturhub skill ls | outdated | add <slug> | update <slug> | doctor <slug> | run <slug> | exec <slug> <action>"
         );
         process.exit(1);
       }
