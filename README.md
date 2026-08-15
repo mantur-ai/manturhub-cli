@@ -51,11 +51,31 @@ CLI 会在付费调用前按算子实时 schema 校验未知字段、必填项�
 | `manturhub balance [--json]` | 查询余额及美元等值（1 馒头 = $0.01 USD） |
 | `manturhub skill ls [--json]` / `skill add <slug> [--client codex]` | 浏览并从当前 ManturHub 站点安装业务 Skill |
 | `manturhub skill outdated [--json]` / `skill update <slug> [--force]` | 比较本地与线上版本并更新；本地修改默认不覆盖 |
+| `manturhub skill doctor <slug>` / `skill run <slug> --project <目录>` | 验证 Skill 安装与依赖；从指定项目目录启动或恢复工作流 |
+| `manturhub skill exec <slug> <action> -- <参数>` | 给 Agent 使用的安全机器入口；只执行 Skill 包声明的白名单动作 |
 | `manturhub recipe [关键词]` / `recipe get <ID>` | 搜索并查看已验证配方 |
 | `manturhub suite ls [--json]` / `suite install <slug>` | 安装多角色 Agent 套件，不复制 API Key |
 | `manturhub init [--force]` | 从线上安装核心 `manturhub` Skill，并给当前项目写入 Agent 使用引导 |
 
 机器消费输出可在支持的查询命令上加 `--json`。进度和提示写入 stderr，JSON 结果写入 stdout。
+
+## Skill 本地运行契约
+
+需要确定性本地动作的 Skill 可在包根目录声明 `skill-runtime.json`：
+
+```json
+{
+  "schema_version": 1,
+  "runtime": "node",
+  "minimum_cli_version": "0.10.0",
+  "entry": "runtime/runner.mjs",
+  "doctor_action": "doctor",
+  "run_action": "run",
+  "actions": ["doctor", "run", "validate-input"]
+}
+```
+
+CLI 只执行 `actions` 白名单内的动作，且入口必须是 Skill 包内的 `.mjs` 文件。执行前会验证当前站点、可信安装记录、整包 SHA-256、frontmatter 版本和最低 CLI 版本；本地内容被修改、入口越界或动作未声明时直接失败，不会寻找其他脚本或解释器。动作必须只向 stdout 写一个 JSON object，日志与进度写 stderr。
 
 环境变量：`MANTURHUB_KEY`（优先于配置文件） · `MANTURHUB_BASE`（测试或私有部署覆盖，默认 `https://hub.mantur.ai`）。
 
