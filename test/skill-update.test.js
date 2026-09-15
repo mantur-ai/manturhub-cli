@@ -39,7 +39,8 @@ test("semantic Skill versions compare without treating older online versions as 
   assert.equal(compareSkillVersions("1.0.0", "1.1.0"), -1);
 });
 
-test("Skill install records online version, outdated compares live, and update protects local edits", async () => {
+for (const apiKey of ["test-key", ""]) {
+test(`Skill install/update protects local edits with ${apiKey ? "authenticated" : "anonymous"} downloads`, async () => {
   const temp = mkdtempSync(join(tmpdir(), "manturhub-skill-update-test-"));
   const home = join(temp, "home");
   let version = "1.0.0";
@@ -64,7 +65,7 @@ test("Skill install records online version, outdated compares live, and update p
       return;
     }
     if (req.method === "GET" && req.url === "/api/v1/skills/demo-skill/download") {
-      if (req.headers["x-api-key"] !== "test-key") {
+      if (req.headers["x-api-key"] !== (apiKey || undefined)) {
         res.statusCode = 401;
         res.end();
         return;
@@ -84,7 +85,7 @@ test("Skill install records online version, outdated compares live, and update p
     ...process.env,
     HOME: home,
     MANTURHUB_BASE: base,
-    MANTURHUB_KEY: "test-key",
+    MANTURHUB_KEY: apiKey,
     MANTURHUB_DISABLE_UPDATE_CHECK: "1",
   };
   const installed = join(home, ".agents", "skills", "demo-skill", "SKILL.md");
@@ -153,6 +154,8 @@ test("Skill install records online version, outdated compares live, and update p
     rmSync(temp, { recursive: true, force: true });
   }
 });
+
+}
 
 test("manturhub init installs the core Skill from the selected online environment", async () => {
   const temp = mkdtempSync(join(tmpdir(), "manturhub-core-skill-test-"));

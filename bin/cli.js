@@ -336,6 +336,20 @@ async function main() {
         console.error(error.message);
         process.exit(1);
       }
+      if (operator.billing_mode === "internal_free") {
+        const free = {
+          operator_id: operator.id,
+          billing_mode: "internal_free",
+          estimated_dumplings: 0,
+          formula: "内部管理员只读查询，不扣馒头",
+        };
+        console.log(
+          args.includes("--json")
+            ? JSON.stringify(free, null, 2)
+            : `${operator.name}: 内部管理员只读查询，不扣馒头`
+        );
+        break;
+      }
       const r = await apiFetch(`/api/v1/operators/${encodeURIComponent(operator.id)}/quote`, { auth: "optional" });
       if (!r.ok) {
         console.error(`查询价格失败（HTTP ${r.status}）: ${JSON.stringify(r.json)}`);
@@ -420,7 +434,7 @@ async function main() {
         process.exit(1);
       }
       let quoteId = getFlag("confirm");
-      if (!quoteId) {
+      if (!quoteId && operator.billing_mode !== "internal_free") {
         const quote = await apiFetch(`/api/v1/operators/${encodeURIComponent(operatorId)}/quote`, {
           method: "POST",
           body,
